@@ -52,8 +52,31 @@ export function inflate(data: Uint8Array): Uint8Array {
   return new Uint8Array(zlib.inflateSync(Buffer.from(data)));
 }
 
+/**
+ * A plain byte-at-a-time CRC-32, not `zlib.crc32`.
+ *
+ * `zlib.crc32` only exists from Node 20.15, and this package supports 18 —
+ * CI on the oldest row of the matrix is what said so. Writing it out here
+ * also makes the mock a better oracle: it is a third implementation of the
+ * same function rather than a call into the same C library the engine is
+ * being compared against.
+ */
+const CRC_TABLE = /* @__PURE__ */ (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+
 export function crc32(data: Uint8Array, seed = 0): number {
-  return zlib.crc32(Buffer.from(data), seed);
+  let c = ~seed;
+  for (let i = 0; i < data.length; i++) {
+    c = CRC_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return ~c >>> 0;
 }
 
 export function adler32(data: Uint8Array): number {
