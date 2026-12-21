@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ae-core",
+    "crates/ae-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# Pinned in rust-toolchain.toml and gated in CI. A claimed minimum that is
+# never compiled is not a minimum.
+rust-version = "1.90"
+authors = ["Brashkie <dev@brashkie.dev>"]
+license = "Apache-2.0"
+repository = "https://github.com/Brashkie/ansimax-engine"
+homepage = "https://github.com/Brashkie/ansimax-engine"
+
+[workspace.dependencies]
+ae-core = { path = "crates/ae-core" }
+
+criterion = { version = "0.5", features = ["html_reports"] }
+
+napi = { version = "2.16", features = ["napi8"] }
+napi-derive = "2.16"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# No `panic = "abort"`. In an addon it turns a recoverable Rust panic into a
+# dead Node process: N-API catches an unwinding panic and raises it as a
+# JavaScript exception, and it cannot catch an abort.
+strip = "symbols"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+# Benches are useless unoptimized, and `cargo bench` uses this profile.
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

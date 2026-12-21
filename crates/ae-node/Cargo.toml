@@ -1,0 +1,22 @@
+[package]
+name = "ae-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Node.js native addon for ansimax-engine via napi-rs"
+
+[lib]
+crate-type = ["cdylib"]
+
+# N-API and the core crate, nothing else. Anything declared here and unused is
+# build time spent on code that never runs.
+[dependencies]
+ae-core = { workspace = true }
+napi = { workspace = true }
+napi-derive = { workspace = true }
+
+[build-dependencies]
+napi-build = "2.1"

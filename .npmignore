@@ -1,0 +1,12 @@
+crates/
+target/
+__tests__/
+bench/
+scripts/
+.github/
+Cargo.toml
+Cargo.lock
+rust-toolchain.toml
+tsup.config.ts
+vitest.config.ts
+tsconfig.json

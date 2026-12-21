@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+npm/
+coverage/
+*.node
+index.js
+index.d.ts
