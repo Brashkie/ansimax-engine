@@ -91,12 +91,14 @@ zlib loses the same way on that input, for the same reason: when the work
 
 | export | status | against `ansimax` |
 | --- | --- | --- |
-| `base64Encode` | Rust | byte-identical |
+| `base64Encode` | Rust, AVX2 where the CPU has it | byte-identical |
 | `base64Decode` | Rust | new — `ansimax` has no decoder |
-| `crc32`, `adler32` | Rust | byte-identical |
+| `crc32` | Rust, folding with `pclmulqdq` | byte-identical |
+| `adler32` | Rust, AVX2 where the CPU has it | byte-identical |
+| `adler32` | Rust | byte-identical |
 | `inflate`, `inflateRaw` | Rust | byte-identical (inflating is deterministic) |
 | `deflate`, `deflateRaw` | Rust | valid, not byte-identical — see below |
-| `encodeQR` | Rust | byte-identical, every module |
+| `encodeQR` | Rust, packed mask search | byte-identical, every module |
 | `medianCutPalette` | TypeScript | not ported — `cbrt` differs between Rust and V8 |
 
 Everything else is `ansimax`, re-exported unchanged.
@@ -251,6 +253,213 @@ bits on its distance code than the extra length buys back.
 
 ---
 
+---
+
+## base64, and the one line of assembly
+
+Muła–Lemire, 24 bytes in and 32 out per iteration, with AVX2 where the CPU
+has it.
+
+```
+base64Encode     ansimax TS    ae-core      gain     GB/s
+1 KB                 8.9 us     0.11 us     81x      9.24
+48 KB              444.3 us     3.84 us    117x     12.81
+1 MB            80,124.3 us    85.19 us    940x     12.31
+```
+
+The 1 MB row flatters it: `ansimax`'s encoder degrades badly at that size,
+so most of the 940x is its degradation rather than this package's speed.
+Against **this package's own scalar encoder** — still the fallback, still in
+the tests — the vector path is **7.65x**, and that is the number the work
+actually bought.
+
+### Why there is assembly in here
+
+The interesting part of the algorithm is how it splits a 24-bit group into
+four 6-bit fields. That wants shifts by 18, 12, 6 and 0 — four different
+amounts, which no SIMD unit will do in one instruction. So the fields are
+moved by *multiplication*: multiplying high by 0x0400 is a shift right by 6
+and by 0x0040 a shift right by 10, in the same instruction on alternating
+16-bit lanes.
+
+LLVM undoes it. It recognises that multiplying high by a power of two is a
+shift, rewrites the multiply as a variable shift, discovers AVX2 has no
+variable 16-bit shift either — `vpsrlvw` is AVX-512 — and so widens to
+32-bit lanes with `vpmovzxwd`, shifts with `vpsrlvd` and narrows back. The
+disassembly of the intrinsics version contains **no `vpmulhuw` at all**.
+
+```
+rust avx2 intrinsics     7.31    8.86    8.70    6.00
+rust avx2 + asm mulhi    9.66   12.50   11.91    6.42
+c    avx2 intrinsics     9.84   11.94   11.55    6.33
+```
+
+One `asm!("vpmulhuw …")` takes all of it back and lands on what C gets from
+the plain intrinsic. It is the only assembly in this crate, and it is not
+there to beat the compiler at scheduling — it is there to stop it from
+undoing the algorithm.
+
+### The fallback got faster too
+
+The scalar encoder was appending four single bytes per group. One four-byte
+append instead is **55% faster**: 1.08 → 1.67 GB/s. That is not polish — it
+is the path a machine without AVX2 runs, and it was also quietly flattering
+the first measurement of the vector path, which read 13.2x against the slow
+baseline and 7.65x against the fixed one.
+
+---
+
+## adler32, and the half that portable SIMD cannot reach
+
+`adler32` runs on every zlib-wrapped `deflate` and `inflate`, which made it
+the first thing worth vectorizing: it does work on every stream whether or
+not anybody called it by name.
+
+```
+adler32          ansimax TS    ae-core      gain     GB/s
+1 KB                 0.9 us     0.02 us     43.0x    49.04
+48 KB               34.9 us     0.98 us     35.5x    49.92
+1 MB               761.5 us    23.87 us     31.9x    43.93
+```
+
+Against this package's own scalar loop — still the fallback, still in the
+bench — the vector path is **13.4x**.
+
+Two instructions carry it, and both are the kind no portable vector type
+can name. `_mm256_sad_epu8` against zero totals 32 bytes into four 64-bit
+lanes in a single step; that is a *horizontal* sum, and lane-wise
+arithmetic cannot express it at any register width.
+`_mm256_maddubs_epi16` against descending weights does the positional part,
+multiplying and adding adjacent pairs together.
+
+The distance term needs no running scalar either. A second accumulator adds
+the first one once per chunk, so every chunk ends up adding the sum of all
+the chunks before it exactly once more — which is the `32·(M−1−k)` term
+written as one add per iteration instead of a multiply.
+
+### What portable SIMD would have cost
+
+The same kernel written in Zig with `@Vector` alone — no intrinsics, no
+assembly, and compiling for ARM unchanged — measured against the same data:
+
+```
+                      1 KB     48 KB      1 MB     16 MB
+scalar                2.76      2.76      2.73      2.61
+@Vector portable     15.56     18.25     17.71     12.80
+avx2 intrinsics      40.60     39.00     32.80     17.04
+```
+
+**Portable reaches about half.** It is 6.6x over scalar on its own, so the
+trade is real where a second implementation is not affordable — an ARM port
+would take it rather than write NEON by hand. On x86, where the intrinsics
+are already written, half is not a trade worth making.
+
+That number is also a correction. An earlier run of the same comparison put
+portable at a *sixth* of the intrinsics, and that was a build flag, not a
+fact: the Zig half was compiling at the target baseline, which is SSE2 —
+128 bits against 256, with no `pshufb` at all. Counting VEX-encoded
+instructions in the emitted assembly found it, and the fix was to compile
+the vector half separately with AVX2 enabled, because Zig picks its CPU per
+compilation where Rust and C pick it per function.
+
+---
+
+## crc32 folds instead of looking up
+
+The table was never the fast way, it was the portable way. `crc32` now
+multiplies carrylessly with `pclmulqdq` where the CPU has it, folding the
+message as polynomials over GF(2)[x] instead of walking a 16 KiB table.
+
+```
+crc32            ansimax TS    ae-core      gain     GB/s
+1 KB                 2.2 us     0.3 us      7.8x     3.57
+48 KB              108.7 us     3.2 us     33.9x    15.33
+1 MB             2,712.3 us    38.6 us     70.4x    27.20
+```
+
+Against this package's own previous implementation — slicing-by-16, which
+is still the fallback — folding is **7.7x**. The shootout that decided it:
+
+```
+                      1 KB     48 KB      1 MB     16 MB
+byte-at-a-time        0.50      0.49      0.49      0.49
+slice-by-16           3.13      3.09      3.09      2.91
+fold, one chain       6.07      6.46      6.46      6.01
+fold, four chains    15.20     24.08     24.33     14.98
+```
+
+**Four accumulators, not one, and that is most of the number.** Same
+algorithm and the same count of multiplications; the only difference is that
+four chains are independent. `pclmulqdq` takes several cycles to produce a
+result and accepts a new operation every cycle, so one chain leaves the unit
+idle. It is the same reason slicing-by-16 beats the byte-at-a-time loop,
+applied a level further down.
+
+At 16 MB everything fast converges around 15 GB/s because the buffer no
+longer fits in cache and the bottleneck is the memory bus, not the code.
+Note that slicing-by-16 barely moves there — it was never close to the
+ceiling. Folding is.
+
+### Derived, not copied
+
+The five folding constants are computed at compile time from the polynomial
+by repeated multiply-by-x, and the tests check them against the values
+zlib-ng and Chromium publish. A derivation agreeing with an independent
+source beats one source copied twice.
+
+Which half of the accumulator takes which constant was settled the same way.
+Inverting it still produces a plausible-looking checksum, so rather than
+recall it, both orders were run against the table implementation and the one
+that agreed was kept.
+
+### Two ways to be slower, so two things reported
+
+A CPU without carry-less multiply takes the table path and gets the right
+answer. That is correct at runtime and precisely what a benchmark should not
+be unaware of, so `engineStatus()` reports it:
+
+```ts
+engineStatus();
+// → { native: true, accelerated: [...], crc32Backend: 'pclmulqdq' }
+```
+
+The two paths are held to byte-identical output over **every length from 0
+to 4096** plus seeded resumption, in `cargo test`, and against `ansimax` at
+the sizes where the implementation switches, in the parity gate. A suite
+built from short fixtures would pass without ever running the folding code.
+
+### What it is worth, honestly
+
+Inside `png/encode` the crc32 of 48 KB of scanlines drops from about 15 µs
+to 2 µs against a 1,599 µs total — **under 1%, noise**. The 70x is for code
+that calls `crc32` directly on large buffers, which is a real use and is in
+the public API, but it does not move PNG encoding.
+
+### The language question, measured
+
+The same two kernels, written in C with the same algorithm and the same
+constants, compiled by the same LLVM:
+
+```
+                        1 KB    48 KB     1 MB
+C faster at folding    +0.6%    +6.6%    +4.8%
+Rust faster at tables +11.4%   +12.7%   +12.0%
+folding over tables     4.8x     7.9x     7.8x
+```
+
+Each language wins one kernel, and the algorithm wins by two orders of
+magnitude more than either. 3-6% does not pay for a second build chain, a
+second compiler across seven CI targets, and a second place where the
+byte-exactness verification can slip. So: one toolchain.
+
+Two explanations for Rust's 12% on the table kernel were tested and both
+were wrong — `restrict` on the C pointers changed nothing, and neither did
+matching the optimization level at `-O3`. It is consistent across every size,
+which rules out anything that happens once per call and leaves the loop body.
+Unexplained, and recorded as unexplained.
+
+---
+
 ## Measured and rejected: package-merge
 
 DEFLATE caps Huffman code lengths at 15 bits. zlib builds the unlimited tree
@@ -275,6 +484,193 @@ to a single output byte, and kept the guarantee for input that needs it.
 
 The test that measures this prints both numbers on every run, so the claim
 stays checked rather than remembered.
+
+
+---
+
+## QR's mask search, over packed rows
+
+A QR encode is **5.5x faster**. 96% of one was the mask search — eight
+masks, each applied to the whole grid and scored against four penalty rules
+— and it came apart in five steps, each measured before the next was
+written.
+
+```
+five payload sizes summed      level L     level H
+before                        3473.27 us  7787.14 us
+packed rule 2                 2835.94     6182.24
+branchless rules 1 and 3      2100.51     4780.08
+ring instead of a shift       1618.60     3478.77
+bit-matrix transpose          1339.72     2794.02
+no masking of the grid at all  622.85     1411.66
+```
+
+### Rule 2: 64 blocks at a time
+
+Rule 2 asks whether each 2x2 block is one colour — four loads and three
+comparisons per block. Packed into 64-bit words it is three XORs, two ANDs
+and a popcount per **64** blocks:
+
+```text
+~(a ^ a>>1)   column x agrees with x+1 in row y
+~(a ^ b)      row y agrees with row y+1 at column x
+~(b ^ b>>1)   column x agrees with x+1 in row y+1
+```
+
+1080 µs to 48 over the eight masks, **22.5x**. Packing is `vpcmpgtb` plus
+`vpmovmskb` where the CPU has AVX2 — 32 modules per pair of instructions,
+because `bool` is already a byte holding 0 or 1.
+
+### Rules 1 and 3: walk runs, not modules
+
+They walked every module asking "same colour as the last?", which on a QR
+grid is not a predictable branch: about 6.3 ns per module for a loop that
+does almost nothing, which is roughly one mispredict. `w ^ (w >> 1)` answers
+it for 64 modules at once, and `trailing_zeros` then walks the *runs* —
+about half as many iterations, none branching on the data.
+
+How runs are *scored* was not touched. The same state machine was lifted out
+intact, so a disagreement with the old loop could only come from the
+extraction, and the test could say which half was wrong.
+
+### The run history was the real cost
+
+It kept its seven lengths newest-first by shifting the array on every run: a
+24-byte move per run, and runs arrive about once per two modules. A rotating
+index instead was worth **23-27% of the whole encode** on its own — more
+than rule 2 and the branchless rewrite had been.
+
+### Then the transpose became the bottleneck
+
+Rules 1 and 3 read columns as rows, which needs the grid transposed. That
+was a module-at-a-time loop, and once the rules were cheap it became the
+single most expensive piece of the search: 648 µs against 34 for packing the
+rows. As a 64x64 bit-matrix transpose — six rounds of shift, mask and xor
+per block, nine blocks for the largest common symbol — it is 51 µs.
+**12.6x.**
+
+The shifts are mirrored from the form *Hacker's Delight* gives. The book
+numbers columns from the most significant bit; this packing numbers them
+from the least, which is the natural direction when column `x` is bit
+`x % 64`. Written the book's way it produced a rotation — a plausible wrong
+answer rather than anything that looked broken.
+
+### Not for locality
+
+That was the first guess and it was wrong. The largest symbol's grid is
+31 KB of `bool` and already sits in cache; measured, the column walk of
+rules 1 and 3 — striding 149 bytes between reads — was *faster* than the row
+walk. There was nothing to bring closer. Packing buys arithmetic.
+
+### How it is held to the old answer
+
+Both per-module implementations stay in the tree under `cfg(test)`, so the
+new ones are checked against something other than themselves: 160 real
+grids, four error-correction levels at five payload sizes under all eight
+masks, which puts the 64-bit word boundary at a different offset against
+every QR width. The transpose has its own test against reading the grid by
+column, because a transpose is the easiest thing here to get subtly wrong
+and would still produce a plausible score.
+
+`qr-parity.cjs` then holds the whole encoder to `ansimax` across 1,152
+symbols and 2,160,288 modules.
+
+### No candidate is ever written into the grid
+
+That was the last and largest step. A mask is a function of position, not of
+the data, so what it changes is the same XOR mask every time — and the format
+bits, which the mask never touches, are the only other difference between one
+candidate and the next. So the grid is packed once with mask 0's format
+written, and each candidate is one XOR away from it. Transposing is linear
+over XOR, so the column view comes the same way.
+
+That removed two full passes over every module per candidate *and* the
+repacking, and was worth another **2.1x** on top of everything above.
+
+The pattern is generated as words rather than module by module. Every one of
+the eight mask functions depends on `x` only through `x % 2`, `x % 3` and
+`(x / 3) % 2`, so for a fixed row it repeats with period six: six evaluations
+give the row's pattern and one multiply replicates it across a 64-bit word.
+
+Rotating the finished word to phase it is the obvious thing and is wrong,
+because 64 is not a multiple of six — the bits that wrap round the top land a
+phase out of step. The six-bit pattern is rotated *before* it is replicated
+instead. The test caught that on the tenth row of a 129-module symbol, which
+is the first row the format bits stop covering for.
+
+### What is left
+
+Nothing obvious. The search is now the two run-length walks and little else.
+
+## Where a QR encode actually spends its time
+
+96% of it is the mask search.
+
+```
+                   searching   mask forced   the search is
+level L, 2048 B    2009.1 us       77.8 us          96.1%
+level H, 2048 B    4654.4 us      146.8 us          96.8%
+```
+
+Eight masks, each applied to the whole grid and scored against four penalty
+rules. Bit packing, Reed-Solomon and grid construction share the other 4%.
+
+That number is measured by forcing a mask through the public option, which
+is a supported path rather than a deletion. The distinction matters, because
+the first attempt here was a deletion and it lied: ablating Reed-Solomon's
+inner loop put it at 55% of a level-H encode. The loop is the only thing
+that writes the remainder register, so removing it lets the compiler fold
+away the feedback term and the per-byte shift as well — the measurement
+covered the function, not the loop. Measured honestly the function is under
+1% of an encode.
+
+Reed-Solomon's inner loop did get 10-27% faster on its own terms, by taking
+each generator coefficient's logarithm once per encode instead of once per
+data byte. It is kept for being strictly faster and is worth about 0.2% of
+an encode today. If the mask search is ever fixed it becomes a fifth of the
+work.
+
+---
+
+## Measured and rejected: the branchless bit-reader refill
+
+inflate's bit reader tops up a byte at a time. The standard fast version
+loads eight bytes at once and is branchless — one load and three arithmetic
+operations against a loop that runs up to eight times. On a bit reader
+measured *in isolation*, with nothing running but a serial width
+dependency, it is **2.2x**.
+
+Inside this decoder it is worth nothing:
+
+```
+                  text (us)                noise (us)
+eight bytes   784.3  775.3  788.4     44.7  40.2  42.4
+byte at a time 785.6  776.4  778.5     41.8  38.7  40.6
+```
+
+Identical on compressible input and slightly worse on incompressible.
+inflate spends its time in the Huffman table and the LZ77 copy; the refill
+is a small enough share of it that the extra branch costs more than the
+loop it removes.
+
+The isolated kernel was not wrong, it was answering a different question —
+the same way the GF(256) result did. A buffer multiplied by a fixed
+coefficient is 21x faster with `pshufb`, and Reed-Solomon multiplies a
+*short* array by a coefficient that changes every byte, so the table setup
+costs more than the work. Two of four kernels from that shootout did not
+transfer. Measuring the kernel is not measuring the program.
+
+It also carried a bug worth recording. The eight-byte refill leaves the
+bits of the byte at the cursor that did not fit under bit 64 sitting above
+the valid-bit count — sound on its own, because the next refill reloads the
+same byte and ORs identical bits back over them. But `read_bytes` drains
+the buffer and then copies straight from the source, jumping the cursor
+past those bytes and leaving the stale bits to collide with the next
+refill. It produced `BadCode` on a 1 MB round trip, and no unit test caught
+it: the suite had been run filtered to `inflate` after a change that
+affects the whole decoder.
+
+The reasoning is kept beside `refill` so it is not planned again.
 
 ---
 

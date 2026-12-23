@@ -21,8 +21,14 @@ fn base64(c: &mut Criterion) {
         let text = ae_core::base64_encode(&data);
 
         group.throughput(Throughput::Bytes(len as u64));
-        group.bench_function(format!("encode/{len}"), |b| {
+        group.bench_function(format!("encode/avx2/{len}"), |b| {
             b.iter(|| ae_core::base64_encode(black_box(&data)));
+        });
+        // The baseline the vector path answers to, and the path a machine
+        // without AVX2 runs. Keeping it here is what makes the other row a
+        // number rather than an assertion.
+        group.bench_function(format!("encode/scalar/{len}"), |b| {
+            b.iter(|| ae_core::base64::encode_scalar(black_box(&data)));
         });
         group.bench_function(format!("decode/{len}"), |b| {
             b.iter(|| ae_core::base64_decode(black_box(&text)).unwrap());
@@ -47,8 +53,13 @@ fn checksums(c: &mut Criterion) {
         group.bench_function(format!("crc32/simple/{len}"), |b| {
             b.iter(|| ae_core::checksum::crc32_simple(black_box(&data), 0));
         });
-        group.bench_function(format!("adler32/{len}"), |b| {
+        group.bench_function(format!("adler32/avx2/{len}"), |b| {
             b.iter(|| ae_core::adler32(black_box(&data)));
+        });
+        // The baseline the vector path answers to. Keeping it here is what
+        // makes the other row a number rather than an assertion.
+        group.bench_function(format!("adler32/scalar/{len}"), |b| {
+            b.iter(|| ae_core::checksum::adler32_scalar(black_box(&data)));
         });
     }
 

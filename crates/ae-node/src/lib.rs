@@ -58,6 +58,37 @@ pub fn crc32(data: Uint8Array, seed: Option<u32>) -> u32 {
     ae_core::crc32(&data, seed.unwrap_or(0))
 }
 
+/// Which CRC-32 implementation this machine will use: `pclmulqdq` where the
+/// CPU has carry-less multiply, `slice-by-16` otherwise.
+///
+/// Exposed because the fallback is silent by design. A machine without the
+/// instruction still gets the right answer, which is correct at runtime and
+/// exactly what a benchmark should not be unaware of.
+#[napi]
+#[must_use]
+pub fn crc32_backend() -> String {
+    ae_core::checksum::crc32_backend().to_owned()
+}
+
+/// Which base64 encoder this machine will use: `avx2` where the CPU has
+/// it, `scalar` otherwise.
+#[napi]
+#[must_use]
+pub fn base64_backend() -> String {
+    ae_core::base64::encode_backend().to_owned()
+}
+
+/// Which Adler-32 implementation this machine will use: `avx2` where the
+/// CPU has it, `scalar` otherwise.
+///
+/// Exposed for the same reason as [`crc32_backend`]: the fallback is
+/// silent, correct, and about fourteen times slower.
+#[napi]
+#[must_use]
+pub fn adler32_backend() -> String {
+    ae_core::checksum::adler32_backend().to_owned()
+}
+
 /// Adler-32, the checksum a zlib stream ends with.
 #[napi]
 #[must_use]

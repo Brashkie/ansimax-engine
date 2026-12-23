@@ -65,6 +65,9 @@ interface NativeAddon {
   inflate(data: Uint8Array, sizeHint?: number): Uint8Array;
   inflateRaw(data: Uint8Array, sizeHint?: number): Uint8Array;
   crc32(data: Uint8Array, seed?: number): number;
+  crc32Backend(): string;
+  adler32Backend(): string;
+  base64Backend(): string;
   adler32(data: Uint8Array): number;
   encodeQr(
     text: string,
@@ -99,6 +102,9 @@ function loadNative(): MaybeNative {
     'inflate',
     'inflateRaw',
     'crc32',
+    'crc32Backend',
+    'adler32Backend',
+    'base64Backend',
     'adler32',
     'encodeQr',
   ];
@@ -114,6 +120,32 @@ export interface EngineStatus {
   readonly native: boolean;
   /** Names of the exports this build routes to Rust. Empty when `native` is false. */
   readonly accelerated: readonly string[];
+  /**
+   * Which CRC-32 implementation this CPU gets: `'pclmulqdq'` where it has
+   * carry-less multiply, `'slice-by-16'` otherwise, `'javascript'` when the
+   * addon did not load at all.
+   *
+   * There are two ways to silently end up on a slower path — no addon, and
+   * no instruction — and both produce the right answer. This reports the
+   * second one for the same reason {@link EngineStatus.native} reports the
+   * first.
+   */
+  readonly crc32Backend: string;
+
+  /**
+   * Which Adler-32 kernel the native addon chose: `avx2`, `scalar`, or
+   * `javascript` when the addon did not load.
+   *
+   * Adler-32 runs on every zlib-wrapped `inflate` and `deflate`, so this is
+   * the backend most likely to be doing work you did not ask for by name.
+   */
+  readonly adler32Backend: string;
+
+  /**
+   * Which base64 encoder the native addon chose: `avx2`, `scalar`, or
+   * `javascript` when the addon did not load.
+   */
+  readonly base64Backend: string;
 }
 
 const ACCELERATED = [
@@ -145,6 +177,9 @@ const ACCELERATED = [
 export const engineStatus = (): EngineStatus => ({
   native: native !== null,
   accelerated: native === null ? [] : ACCELERATED,
+  crc32Backend: native === null ? 'javascript' : native.crc32Backend(),
+  adler32Backend: native === null ? 'javascript' : native.adler32Backend(),
+  base64Backend: native === null ? 'javascript' : native.base64Backend(),
 });
 
 // ─── Everything ansimax exports ─────────────────────────────────────────────

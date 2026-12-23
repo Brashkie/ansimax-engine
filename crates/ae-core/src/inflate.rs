@@ -102,12 +102,43 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// Top up to at least 56 bits when the input allows it.
+    /// Top up to at least 56 bits, a byte at a time.
     ///
     /// Past the end this shifts in zeros rather than failing: a truncated
     /// stream must be caught where the missing bits are *used*, so the error
     /// names what was being read. Zeros can only ever produce a `BadCode` or
     /// a `Truncated` downstream, never a plausible wrong answer.
+    ///
+    /// # Measured and rejected: the branchless eight-byte refill
+    ///
+    /// The standard fast refill loads eight bytes at the cursor, shifts them
+    /// above whatever is buffered, advances the cursor by the whole bytes
+    /// that consumed and sets the count to `have | 56` — one load and three
+    /// arithmetic operations against this loop's up-to-eight iterations.
+    /// Measured on a bit reader *in isolation*, with nothing but a serial
+    /// width dependency, it is **2.2x** (0.23 → 0.50 GB/s).
+    ///
+    /// Measured inside this decoder it is worth nothing:
+    ///
+    /// ```text
+    ///                   text (us)                noise (us)
+    /// eight bytes   784.3  775.3  788.4     44.7  40.2  42.4
+    /// byte at a time 785.6  776.4  778.5     41.8  38.7  40.6
+    /// ```
+    ///
+    /// Identical on compressible input and slightly *worse* on
+    /// incompressible, because inflate spends its time in the Huffman table
+    /// and the LZ77 copy, not here — the refill is a small enough share that
+    /// the extra branch costs more than the loop it removes.
+    ///
+    /// It also came with a real bug, which is the other half of why it is
+    /// not here. The eight-byte refill leaves the bits of the byte at `pos`
+    /// that did not fit under bit 64 sitting *above* `have`. That is sound
+    /// on its own — the next refill reloads the same byte and ORs identical
+    /// bits over them — but [`Self::read_bytes`] drains the buffer and then
+    /// copies straight from the source, jumping `pos` past those bytes and
+    /// leaving the stale bits to collide with the next refill. It produced
+    /// `BadCode` on a 1 MB round trip and no unit test caught it.
     #[inline]
     fn refill(&mut self) {
         while self.have <= 56 {
@@ -600,6 +631,58 @@ pub fn inflate(data: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Inflate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bit reader against an independently written one.
+    ///
+    /// Not a round-trip test: a round trip would pass if both the writer and
+    /// the reader were wrong in the same direction. This reads the same
+    /// buffer through `Bits` and through a reader written straight from the
+    /// definition — bit `i` is bit `i % 8` of byte `i / 8`, least
+    /// significant first — with the widths varying so the fast refill is
+    /// entered at every possible value of `have`.
+    #[test]
+    fn the_bit_reader_agrees_with_the_definition() {
+        fn reference(src: &[u8], at: usize, n: u32) -> u32 {
+            let mut v = 0u32;
+            for b in 0..n as usize {
+                let i = at + b;
+                let bit = if i / 8 < src.len() {
+                    u32::from(src[i / 8] >> (i % 8) & 1)
+                } else {
+                    0
+                };
+                v |= bit << b;
+            }
+            v
+        }
+
+        let mut src = vec![0u8; 4096];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in &mut src {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24).to_le_bytes()[0];
+        }
+
+        // Every starting width from 1 to 16, so the refill is reached with
+        // `have` at every residue, and run past the end of the buffer so the
+        // phantom-zero tail is covered too.
+        for first in 1..=16u32 {
+            let mut bits = Bits::new(&src);
+            let mut at = 0usize;
+            let mut n = first;
+            while at + 32 <= src.len() * 8 + 64 {
+                assert_eq!(
+                    bits.take(n),
+                    reference(&src, at, n),
+                    "at bit {at}, width {n}"
+                );
+                at += n as usize;
+                n = 1 + (n % 16);
+            }
+        }
+    }
 
     #[test]
     fn reverses_bits_within_a_width() {

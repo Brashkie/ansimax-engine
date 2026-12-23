@@ -369,15 +369,71 @@ impl Gf {
     }
 
     /// The remainder of `data` divided by the generator — the EC codewords.
+    ///
+    /// Two things move out of the inner loop. The logarithm of each generator
+    /// coefficient is fixed for the whole encode and was being looked up
+    /// once per data byte; it is taken once here instead. And `mul`'s two
+    /// zero checks go with it: `factor == 0` is tested once per byte rather
+    /// than once per coefficient, and the generator's coefficients are never
+    /// zero — a QR generator is a product of `(x - 2^i)` and no such product
+    /// has a zero coefficient, which
+    /// `no_generator_has_a_zero_coefficient` holds to over every degree the
+    /// standard uses.
+    ///
+    /// What is left per coefficient is one add and one lookup. Measured on
+    /// this function alone, over 2048 bytes:
+    ///
+    /// ```text
+    /// degree    before    after
+    ///      7   20.54 us  19.75 us
+    ///     15   30.09 us  23.71 us
+    ///     22   38.69 us  34.17 us
+    ///     30   45.43 us  41.32 us
+    /// ```
+    ///
+    /// It is kept for being strictly faster, not for mattering: this
+    /// function is **under 1% of a QR encode**. An earlier attempt to
+    /// attribute cost here read 55% and was wrong, because it ablated the
+    /// inner loop — which is the only thing that writes `result` — so the
+    /// compiler folded away `factor = byte ^ result[0]`, the `copy_within`
+    /// and most of the function along with it. Deleting the only producer
+    /// of a function's output measures the function.
+    ///
+    /// Where the time actually is: **96% of an encode is the mask search**,
+    /// measured by forcing a mask through the public option rather than by
+    /// deleting anything — 2009 µs against 78 µs at level L with 2048 bytes
+    /// of payload. If that is ever fixed, this function becomes a fifth of
+    /// the work and this hoist will be worth measuring again.
     fn remainder(&self, data: &[u8], generator: &[u8]) -> Vec<u8> {
         let degree = generator.len();
+
+        // On the stack, not in a `Vec`: this runs once per block and a
+        // heap allocation here cost more than the lookups it saved — the
+        // `Vec` form measured 2.4% *slower* at level H. 30 is the most
+        // error-correction codewords the standard puts in one block.
+        let mut logs = [0u16; 32];
+        for (slot, &g) in logs.iter_mut().zip(generator.iter()) {
+            // `exp` is 512 long precisely so a sum of two of these needs no
+            // modulo: both logarithms are at most 254.
+            *slot = u16::from(self.log[usize::from(g)]);
+        }
+        let logs = &logs[..degree];
+        debug_assert!(
+            generator.iter().all(|&g| g != 0),
+            "a zero coefficient would make its logarithm meaningless"
+        );
+
         let mut result = vec![0u8; degree];
         for &byte in data {
             let factor = byte ^ result[0];
             result.copy_within(1.., 0);
             result[degree - 1] = 0;
-            for (i, &g) in generator.iter().enumerate() {
-                result[i] ^= self.mul(g, factor);
+            if factor == 0 {
+                continue;
+            }
+            let lf = u16::from(self.log[usize::from(factor)]);
+            for (slot, &lg) in result.iter_mut().zip(logs.iter()) {
+                *slot ^= self.exp[usize::from(lg + lf)];
             }
         }
         result
@@ -606,6 +662,118 @@ fn mask_applies(mask: u32, x: usize, y: usize) -> bool {
     }
 }
 
+/// The fifteen format bits for a level and mask, before they are placed.
+///
+/// Lifted out of [`draw_format`] so a candidate's format can be compared
+/// against another candidate's without a grid to write into.
+fn format_bits(level: Level, mask: u32) -> u32 {
+    let data = (level.bits() << 3) | mask;
+    let mut rem = data;
+    for _ in 0..10 {
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    }
+    // The mask 0x5412 stops an all-light format block reading as valid.
+    ((data << 10) | rem) ^ 0x5412
+}
+
+/// Where format bit `i` goes, both copies.
+fn format_positions(size: usize, i: usize) -> [(usize, usize); 2] {
+    let first = if i < 6 {
+        (8, i)
+    } else if i < 8 {
+        (8, i + 1)
+    } else if i == 8 {
+        (7, 8)
+    } else {
+        (14 - i, 8)
+    };
+    let second = if i < 8 {
+        (size - 1 - i, 8)
+    } else {
+        (8, size - 15 + i)
+    };
+    [first, second]
+}
+
+/// What a candidate mask changes, relative to the grid as it stands with
+/// mask 0's format written and nothing masked.
+///
+/// Two parts, and they cannot overlap: the mask pattern, which by
+/// definition never touches a reserved module, and the format bits, which
+/// are reserved. So the whole difference is one XOR mask.
+///
+/// The pattern is generated as words rather than module by module. Every
+/// one of the eight mask functions depends on `x` only through `x % 2`,
+/// `x % 3` and `(x / 3) % 2`, so for a fixed row it repeats with period
+/// six; six evaluations give the row's pattern and a multiply replicates it
+/// across a 64-bit word. For the largest common symbol that is six
+/// evaluations per row instead of 149.
+fn mask_delta(grid: &Grid, level: Level, mask: u32) -> Packed {
+    // 1s at bit 0, 6, 12, ... 60: multiplying a six-bit pattern by this
+    // lays that pattern down every six bits without the copies colliding.
+    const SPREAD: u64 = 0x1041_0410_4104_1041;
+
+    let size = grid.size;
+    let wpr = size.div_ceil(64);
+    let mut words = vec![0u64; size * wpr];
+
+    // Where a module may be flipped at all.
+    let mut free = vec![0u64; size * wpr];
+    for y in 0..size {
+        let row = &grid.reserved[y * size..(y + 1) * size];
+        pack_row(row, &mut free[y * wpr..(y + 1) * wpr]);
+    }
+
+    for y in 0..size {
+        let mut six = 0u64;
+        for x in 0..6usize {
+            if mask_applies(mask, x, y) {
+                six |= 1 << x;
+            }
+        }
+        let out = &mut words[y * wpr..(y + 1) * wpr];
+        let reserved = &free[y * wpr..(y + 1) * wpr];
+        for (w, slot) in out.iter_mut().enumerate() {
+            // Each word starts 64 columns further along, and 64 ≡ 4 (mod 6).
+            let phase = (w * 4) % 6;
+            // The six-bit pattern is rotated *before* it is replicated, not
+            // after. Rotating the finished 64-bit word is the obvious thing
+            // and is wrong, because 64 is not a multiple of six: the bits
+            // that wrap round the top land a phase out of step. The test
+            // caught it on the tenth row of a 129-module symbol, where the
+            // format bits stop covering for it.
+            let rotated = ((six >> phase) | (six << (6 - phase))) & 0x3F;
+            let laid = rotated.wrapping_mul(SPREAD);
+            // A reserved module is never flipped by the pattern.
+            *slot = laid & !reserved[w];
+        }
+    }
+
+    // Trim anything past the last column, which is not a module.
+    for y in 0..size {
+        let out = &mut words[y * wpr..(y + 1) * wpr];
+        if let Some(last) = out.last_mut() {
+            let valid = size - (wpr - 1) * 64;
+            if valid < 64 {
+                *last &= (1u64 << valid) - 1;
+            }
+        }
+    }
+
+    // Then the format bits that differ from mask 0's.
+    let diff = format_bits(level, 0) ^ format_bits(level, mask);
+    for i in 0..15usize {
+        if diff >> i & 1 == 0 {
+            continue;
+        }
+        for (x, y) in format_positions(size, i) {
+            words[y * wpr + x / 64] ^= 1u64 << (x % 64);
+        }
+    }
+
+    Packed { words, wpr, size }
+}
+
 fn apply_mask(grid: &mut Grid, mask: u32) {
     for y in 0..grid.size {
         for x in 0..grid.size {
@@ -617,29 +785,151 @@ fn apply_mask(grid: &mut Grid, mask: u32) {
     }
 }
 
-/// The four penalty rules of §7.8.3.1, summed. Lower is better.
+// ─── Packed rows ────────────────────────────────────────────────────────────
+
+/// The grid as one bit per module, `wpr` words per row, bit `x % 64` of word
+/// `x / 64` holding column `x`.
 ///
-/// Rule 3 is scored by **run lengths**, not by scanning for a fixed
-/// seven-module bitmap. The spec's shape is the proportion 1:1:3:1:1 with
-/// four modules of light on one side, and at any module size above one the
-/// proportional reading is the correct one. A fixed-pattern scan was tried
-/// first here and picked a different mask from `ansimax` on the very first
-/// symbol, which is how the difference surfaced.
+/// Packing is not for locality. The whole grid of the largest symbol is
+/// 31 KB of `bool` and sits in L1 already — measured: the column walk of
+/// rules 1 and 3, which strides 149 bytes, is *faster* than the row walk,
+/// so there is nothing to bring closer. Packing is for arithmetic: a rule
+/// that asks the same question of every module can ask it of 64 at a time.
+struct Packed {
+    words: Vec<u64>,
+    wpr: usize,
+    size: usize,
+}
+
+impl Packed {
+    fn new(grid: &Grid) -> Self {
+        let size = grid.size;
+        let wpr = size.div_ceil(64);
+        let mut words = vec![0u64; size * wpr];
+        for y in 0..size {
+            let row = &grid.modules[y * size..(y + 1) * size];
+            let out = &mut words[y * wpr..(y + 1) * wpr];
+            pack_row(row, out);
+        }
+        Self { words, wpr, size }
+    }
+
+    /// Two packings of the same size, combined.
+    fn xor(&self, other: &Self) -> Self {
+        debug_assert_eq!(self.size, other.size);
+        Self {
+            words: self
+                .words
+                .iter()
+                .zip(other.words.iter())
+                .map(|(a, b)| a ^ b)
+                .collect(),
+            wpr: self.wpr,
+            size: self.size,
+        }
+    }
+
+    /// Rule 4: how far the dark ratio sits from 50%, in 5% steps.
+    ///
+    /// The padding bits past the last column are zero in every packing, so
+    /// this counts modules and nothing else.
+    fn rule4(&self) -> u32 {
+        let dark: u32 = self.words.iter().map(|w| w.count_ones()).sum();
+        let total = (self.size * self.size) as u32;
+        let deviation = (u64::from(dark) * 20).abs_diff(u64::from(total) * 10) as u32;
+        (deviation.div_ceil(total) - 1) * PENALTY_N4
+    }
+
+    #[inline]
+    fn row(&self, y: usize) -> &[u64] {
+        &self.words[y * self.wpr..(y + 1) * self.wpr]
+    }
+}
+
+/// One row of `bool` into bits.
 ///
-/// The quiet zone counts as light, so a run touching the border is scored as
-/// though light continued past the edge — that is what the `+ size` on the
-/// first and last runs of a line is for.
+/// `bool` is one byte holding 0 or 1, so on x86 this is
+/// `vpcmpgtb` plus `vpmovmskb`: 32 modules per pair of instructions. The
+/// scalar fallback is the same function written the obvious way, and the
+/// tests hold the two to each other.
+fn pack_row(row: &[bool], out: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature was just confirmed.
+        unsafe { pack_row_avx2(row, out) };
+        return;
+    }
+    pack_row_scalar(row, out);
+}
+
+fn pack_row_scalar(row: &[bool], out: &mut [u64]) {
+    for slot in out.iter_mut() {
+        *slot = 0;
+    }
+    for (x, &m) in row.iter().enumerate() {
+        if m {
+            out[x / 64] |= 1u64 << (x % 64);
+        }
+    }
+}
+
+/// # Safety
+/// Requires AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "loadu takes an unaligned pointer by definition"
+)]
+unsafe fn pack_row_avx2(row: &[bool], out: &mut [u64]) {
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "intrinsics are the vocabulary here"
+    )]
+    use std::arch::x86_64::*;
+
+    for slot in out.iter_mut() {
+        *slot = 0;
+    }
+    // `bool` is one byte holding 0 or 1, so the row is already a byte slice
+    // in memory; this names it as one.
+    // SAFETY: `bool` has size 1 and alignment 1, and every bit pattern read
+    // here is only compared, never interpreted back as a `bool`.
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len()) };
+
+    let mut x = 0usize;
+    // SAFETY: every load is bounded by the `x + 32 <= len` test.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        while x + 32 <= bytes.len() {
+            let v = _mm256_loadu_si256(bytes.as_ptr().add(x).cast::<__m256i>());
+            // `bool` is 0 or 1, so the sign bit `movemask` reads is always
+            // clear; comparing against zero first is what puts the value
+            // where the instruction looks for it.
+            let mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(v, zero)) as u32;
+            out[x / 64] |= u64::from(mask) << (x % 64);
+            x += 32;
+        }
+    }
+    for (i, &m) in row[x..].iter().enumerate() {
+        let at = x + i;
+        if m {
+            out[at / 64] |= 1u64 << (at % 64);
+        }
+    }
+}
+
+/// Rule 2 the obvious way, kept as the reference the packed version is
+/// checked against.
 ///
-/// `limit` is the best score found so far. Choosing a mask only needs to
-/// know *which* is smallest, not what the losers scored, so a candidate is
-/// abandoned the moment it passes the incumbent. The check is per row and
-/// per line rather than per module: it has to be cheap against the work it
-/// guards.
-fn penalty(grid: &Grid, limit: u32) -> u32 {
+/// Four loads and three comparisons per block. It is not called by
+/// [`penalty`] any more and exists so that
+/// `the_packed_rule_2_agrees_with_the_one_it_replaces` is comparing against
+/// something other than itself.
+#[cfg(test)]
+fn rule2_scalar(grid: &Grid) -> u32 {
     let size = grid.size;
     let mut score = 0u32;
-
-    // Rule 2: same-colour 2x2 blocks.
     for y in 0..size - 1 {
         for x in 0..size - 1 {
             let c = grid.at(x, y);
@@ -647,14 +937,292 @@ fn penalty(grid: &Grid, limit: u32) -> u32 {
                 score += PENALTY_N2;
             }
         }
-        if score >= limit {
-            return score;
+    }
+    score
+}
+
+/// Rule 2 over packed rows: same-colour 2x2 blocks.
+///
+/// A block at `(x, y)` is uniform when all four of its modules agree, which
+/// as bit arithmetic is three equalities held at once:
+///
+/// ```text
+/// ~(a ^ a>>1)   column x agrees with x+1 in row y
+/// ~(a ^ b)      row y agrees with row y+1 at column x
+/// ~(b ^ b>>1)   column x agrees with x+1 in row y+1
+/// ```
+///
+/// Four operations and a popcount decide 64 blocks, against four loads and
+/// three comparisons for one.
+fn rule2_packed(p: &Packed) -> u32 {
+    let size = p.size;
+    let wpr = p.wpr;
+    let mut blocks = 0u32;
+
+    for y in 0..size - 1 {
+        let a = p.row(y);
+        let b = p.row(y + 1);
+        for w in 0..wpr {
+            // Bit 63 needs its neighbour from the next word.
+            let carry_a = if w + 1 < wpr { a[w + 1] << 63 } else { 0 };
+            let carry_b = if w + 1 < wpr { b[w + 1] << 63 } else { 0 };
+            let a_next = (a[w] >> 1) | carry_a;
+            let b_next = (b[w] >> 1) | carry_b;
+
+            let uniform = !(a[w] ^ a_next) & !(a[w] ^ b[w]) & !(b[w] ^ b_next);
+
+            // Only columns 0..size-1 start a block.
+            let start = w * 64;
+            let valid = (size - 1).saturating_sub(start).min(64);
+            let mask = if valid == 64 {
+                u64::MAX
+            } else if valid == 0 {
+                0
+            } else {
+                (1u64 << valid) - 1
+            };
+            blocks += (uniform & mask).count_ones();
         }
     }
 
-    // Rules 1 and 3. One body walks rows and then columns; only the stride
-    // differs.
-    for horizontal in [true, false] {
+    blocks * PENALTY_N2
+}
+
+/// Columns packed as rows, so rules 1 and 3 can walk a column the same way
+/// they walk a row.
+/// A 64x64 bit matrix transposed in place, `a[i]` being row `i` and bit `j`
+/// column `j`.
+///
+/// Six rounds of shift, mask and xor — the recursive halving from *Hacker's
+/// Delight*. Each round swaps the two off-diagonal blocks of a decreasing
+/// size, leaving the within-block transposition to the rounds after it, so
+/// 4096 bits move in about 190 operations instead of 4096.
+///
+/// The shifts are mirrored from the form the book gives. It numbers columns
+/// from the most significant bit; this packing numbers them from the least,
+/// which is the natural direction when column `x` is bit `x % 64`. Written
+/// the book's way it produced a plausible wrong answer — a rotation rather
+/// than a transpose — rather than anything that looked broken.
+fn transpose64(rows: &mut [u64; 64]) {
+    // `span` is the size of the blocks being swapped this round, halving
+    // from 32 down to 1; `selector` picks the upper block of each pair.
+    let mut span = 32usize;
+    let mut selector = 0xFFFF_FFFF_0000_0000u64;
+    while span != 0 {
+        let mut row = 0usize;
+        while row < 64 {
+            let partner = row + span;
+            let diff = (rows[row] ^ (rows[partner] << span)) & selector;
+            rows[row] ^= diff;
+            rows[partner] ^= diff >> span;
+            row = (row + span + 1) & !span;
+        }
+        span >>= 1;
+        selector ^= selector >> span;
+    }
+}
+
+impl Packed {
+    /// Columns as rows, built from the row packing by transposing bits.
+    ///
+    /// The obvious version walked the grid module by module and set one bit
+    /// each — 22,201 iterations for the largest common symbol — and once the
+    /// rules themselves were cheap it became **the single most expensive
+    /// piece of the mask search**: 648 µs against 34 for packing the rows.
+    /// Transposing 64x64 blocks instead touches nine blocks for that symbol.
+    #[cfg(test)]
+    fn transposed(grid: &Grid) -> Self {
+        Self::new(grid).transpose()
+    }
+
+    fn transpose(&self) -> Self {
+        let rows = self;
+        let size = rows.size;
+        let wpr = rows.wpr;
+        let mut words = vec![0u64; size * wpr];
+
+        for bc in 0..wpr {
+            for br in 0..wpr {
+                let mut block = [0u64; 64];
+                for (i, slot) in block.iter_mut().enumerate() {
+                    let y = br * 64 + i;
+                    if y < size {
+                        *slot = rows.row(y)[bc];
+                    }
+                }
+                transpose64(&mut block);
+                for (i, &v) in block.iter().enumerate() {
+                    let x = bc * 64 + i;
+                    if x < size {
+                        words[x * wpr + br] = v;
+                    }
+                }
+            }
+        }
+
+        Self { words, wpr, size }
+    }
+}
+
+/// The run-length scorer for rules 1 and 3, lifted out unchanged.
+///
+/// This is deliberately the *same* state machine the per-module loop ran.
+/// Only the way runs are produced changes; how they are scored does not, so
+/// a disagreement can only come from the run extraction and the test can say
+/// which half is wrong.
+struct Runs {
+    /// The eight most recent run lengths in a ring, `head` pointing at the
+    /// newest. Seven are needed; eight makes the wrap a mask.
+    ///
+    /// A shifting array was the obvious way and was measured first: runs
+    /// arrive about once per two modules, and `copy_within(0..6, 1)` on
+    /// every one of them is a 24-byte move per run for the sake of keeping
+    /// index 0 meaning "newest". Rotating the index instead costs one store
+    /// and one decrement.
+    h: [u32; 8],
+    head: usize,
+    seen: bool,
+    size: u32,
+    score: u32,
+}
+
+impl Runs {
+    fn new(size: u32) -> Self {
+        Self {
+            h: [0; 8],
+            head: 0,
+            seen: false,
+            size,
+            score: 0,
+        }
+    }
+
+    /// The quiet zone counts as light, so the first run of a line is scored
+    /// as though light continued past the edge.
+    fn push(&mut self, run: u32) {
+        let value = if self.seen {
+            run
+        } else {
+            self.seen = true;
+            run + self.size
+        };
+        self.head = (self.head + 7) & 7;
+        self.h[self.head] = value;
+    }
+
+    /// The 1:1:3:1:1 proportion with four modules of light on one side.
+    fn finders(&self) -> u32 {
+        let at = |k: usize| self.h[(self.head + k) & 7];
+        let n = at(1);
+        let core = n > 0 && at(2) == n && at(3) == n * 3 && at(4) == n && at(5) == n;
+        u32::from(core && at(0) >= n * 4 && at(6) >= n)
+            + u32::from(core && at(6) >= n * 4 && at(0) >= n)
+    }
+
+    /// Rule 1: five in a row, then one more for each beyond.
+    fn rule1(&mut self, run: u32) {
+        if run >= 5 {
+            self.score += PENALTY_N1 + (run - 5);
+        }
+    }
+
+    /// One run of the line, in order. `last` closes it against the trailing
+    /// quiet zone.
+    fn run(&mut self, dark: bool, len: u32, last: bool) {
+        self.rule1(len);
+        if last && !dark {
+            // The final light run merges with the quiet zone beyond it.
+            self.push(len + self.size);
+            self.score += self.finders() * PENALTY_N3;
+            return;
+        }
+        self.push(len);
+        if !dark {
+            self.score += self.finders() * PENALTY_N3;
+        }
+        if last {
+            // A line ending dark is followed by the quiet zone on its own.
+            self.push(self.size);
+            self.score += self.finders() * PENALTY_N3;
+        }
+    }
+}
+
+/// Rules 1 and 3 over packed lines.
+///
+/// The per-module loop asked "is this module the same colour as the last?"
+/// once per module — a branch that a QR grid makes unpredictable, and
+/// mispredicting it cost about 6.3 ns per module for a loop that does
+/// almost nothing. `w ^ (w >> 1)` answers the same question for 64 modules
+/// at once, and `trailing_zeros` then walks the *runs* rather than the
+/// modules: roughly half as many iterations, none of them branching on the
+/// data.
+fn rules13_packed(p: &Packed) -> u32 {
+    let size = p.size;
+    let wpr = p.wpr;
+    let mut score = 0u32;
+
+    for line in 0..size {
+        let w = p.row(line);
+        let mut runs = Runs::new(size as u32);
+
+        // A dark first module means an empty light run precedes it, which
+        // is what the per-module loop pushed when its first comparison
+        // against light failed.
+        let first_dark = w[0] & 1 == 1;
+        if first_dark {
+            runs.run(false, 0, false);
+        }
+
+        let mut dark = first_dark;
+        let mut boundary = 0usize;
+
+        for k in 0..wpr {
+            let start = k * 64;
+            if start >= size {
+                break;
+            }
+            let carry = if k + 1 < wpr { w[k + 1] << 63 } else { 0 };
+            let shifted = (w[k] >> 1) | carry;
+            // Bit i set where module `start + i` differs from `start+i+1`.
+            let mut t = w[k] ^ shifted;
+            // The module past the end of the line is not a transition.
+            let valid = size.saturating_sub(start).min(64);
+            if valid < 64 {
+                t &= (1u64 << valid) - 1;
+            }
+            if valid == 64 && start + 64 >= size {
+                t &= !(1u64 << 63);
+            }
+
+            while t != 0 {
+                let i = t.trailing_zeros() as usize;
+                let end = start + i + 1;
+                runs.run(dark, (end - boundary) as u32, false);
+                boundary = end;
+                dark = !dark;
+                t &= t - 1;
+            }
+        }
+
+        runs.run(dark, (size - boundary) as u32, true);
+        score += runs.score;
+    }
+
+    score
+}
+
+/// Rules 1 and 3 the per-module way, kept as the reference the branchless
+/// version is checked against.
+///
+/// Not called by [`penalty`] any more. It is here so that
+/// `the_packed_rules_1_and_3_agree_with_the_loop` compares against
+/// something other than itself.
+#[cfg(test)]
+fn rules13_scalar(grid: &Grid, horizontal: bool) -> u32 {
+    let size = grid.size;
+    let mut score = 0u32;
+    {
         for line in 0..size {
             // The seven most recent run lengths, newest first.
             let mut h = [0u32; 7];
@@ -711,19 +1279,48 @@ fn penalty(grid: &Grid, limit: u32) -> u32 {
             }
             push(run_length + size as u32, &mut h, &mut first_run_seen);
             score += finders(&h) * PENALTY_N3;
-            if score >= limit {
-                return score;
-            }
         }
     }
-
-    // Rule 4: how far the dark ratio sits from 50%, in 5% steps.
-    let dark = grid.modules.iter().filter(|&&m| m).count() as u32;
-    let total = (size * size) as u32;
-    let deviation = (i64::from(dark) * 20 - i64::from(total) * 10).unsigned_abs() as u32;
-    score += (deviation.div_ceil(total) - 1) * PENALTY_N4;
-
     score
+}
+
+/// The four penalty rules of §7.8.3.1, summed. Lower is better.
+///
+/// Rule 3 is scored by **run lengths**, not by scanning for a fixed
+/// seven-module bitmap. The spec's shape is the proportion 1:1:3:1:1 with
+/// four modules of light on one side, and at any module size above one the
+/// proportional reading is the correct one. A fixed-pattern scan was tried
+/// first here and picked a different mask from `ansimax` on the very first
+/// symbol, which is how the difference surfaced.
+///
+/// The quiet zone counts as light, so a run touching the border is scored as
+/// though light continued past the edge — that is what the `+ size` on the
+/// first and last runs of a line is for.
+///
+/// `limit` is the best score found so far. Choosing a mask only needs to
+/// know *which* is smallest, not what the losers scored, so a candidate is
+/// abandoned the moment it passes the incumbent. The check is per row and
+/// per line rather than per module: it has to be cheap against the work it
+/// guards.
+/// The four penalty rules of §7.8.3.1, summed. Lower is better.
+///
+/// `limit` is the best score found so far. Choosing a mask only needs to
+/// know *which* is smallest, not what the losers scored, so a candidate is
+/// abandoned the moment it passes the incumbent.
+fn penalty_packed(rows: &Packed, cols: &Packed, limit: u32) -> u32 {
+    let mut score = rule2_packed(rows);
+    if score >= limit {
+        return score;
+    }
+    score += rules13_packed(rows);
+    if score >= limit {
+        return score;
+    }
+    score += rules13_packed(cols);
+    if score >= limit {
+        return score;
+    }
+    score + rows.rule4()
 }
 
 // ─── Entry point ────────────────────────────────────────────────────────────
@@ -891,18 +1488,37 @@ pub fn encode(text: &[u8], opts: &Options) -> Result<QrCode, QrError> {
         }
         None => {
             // Try all eight and keep the one the scanner will like best.
+            //
+            // No candidate is ever written into the grid. A mask is a
+            // function of position, not of the data, so what it changes is
+            // the same XOR mask every time — and the format bits, which it
+            // never touches, are the only other difference between one
+            // candidate and the next. So the grid is packed once, with mask
+            // 0's format written, and each candidate is one XOR away from
+            // it. Transposing is linear over XOR, so the column view comes
+            // the same way.
+            //
+            // The version this replaced applied each mask to the grid and
+            // then applied it again to undo it: two passes over every
+            // module per candidate, which was half of what the mask search
+            // cost once the rules themselves were cheap.
+            draw_format(&mut grid, opts.level, 0);
+            let base_rows = Packed::new(&grid);
+            let base_cols = base_rows.transpose();
+
             let mut best = 0u32;
             let mut best_score = u32::MAX;
             for m in 0..8 {
-                draw_format(&mut grid, opts.level, m);
-                apply_mask(&mut grid, m);
-                let score = penalty(&grid, best_score);
-                apply_mask(&mut grid, m); // masking is its own inverse
+                let delta = mask_delta(&grid, opts.level, m);
+                let rows = base_rows.xor(&delta);
+                let cols = base_cols.xor(&delta.transpose());
+                let score = penalty_packed(&rows, &cols, best_score);
                 if score < best_score {
                     best_score = score;
                     best = m;
                 }
             }
+
             draw_format(&mut grid, opts.level, best);
             apply_mask(&mut grid, best);
             best
@@ -918,9 +1534,278 @@ pub fn encode(text: &[u8], opts: &Options) -> Result<QrCode, QrError> {
     })
 }
 
+/// The grid as it stands before any mask, for tests that need to score the
+/// same grid under all eight.
+#[cfg(test)]
+fn premask_grid(text: &[u8], level: Level) -> Option<(usize, Vec<bool>, Vec<bool>)> {
+    let opts = Options {
+        level,
+        mask: Some(0),
+        ..Default::default()
+    };
+    let code = encode(text, &opts).ok()?;
+    let version = ((code.size - 17) / 4) as u32;
+    let mut scaffold = Grid::new(version);
+    draw_function_patterns(&mut scaffold, version, level);
+    let mut grid = Grid {
+        size: code.size,
+        modules: code.modules,
+        reserved: scaffold.reserved,
+    };
+    apply_mask(&mut grid, 0);
+    Some((grid.size, grid.modules, grid.reserved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packed rule 2 against the one it replaces, on real grids.
+    ///
+    /// Not on random bits: the thing that would break it is a word boundary
+    /// landing somewhere particular relative to the grid width, and QR
+    /// widths are what they are. Every version size from 21 to 177 crosses
+    /// the 64-bit boundary at a different offset, and the eight masks give
+    /// eight different bit patterns on each.
+    #[test]
+    fn the_packed_rule_2_agrees_with_the_one_it_replaces() {
+        let mut checked = 0;
+        for n in [16usize, 128, 512, 1024, 2048] {
+            let payload: Vec<u8> = (0..n).map(|i| b'0' + (i % 10) as u8).collect();
+            for level in [Level::L, Level::M, Level::Q, Level::H] {
+                let Some((size, modules, reserved)) = premask_grid(&payload, level) else {
+                    continue;
+                };
+                let mut grid = Grid {
+                    size,
+                    modules,
+                    reserved,
+                };
+                for mask in 0..8u32 {
+                    apply_mask(&mut grid, mask);
+                    let want = rule2_scalar(&grid);
+                    let got = rule2_packed(&Packed::new(&grid));
+                    assert_eq!(got, want, "size {size}, level {level:?}, mask {mask}");
+                    apply_mask(&mut grid, mask);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 100, "only {checked} grids checked");
+    }
+
+    /// The branchless rules 1 and 3 against the per-module loop.
+    ///
+    /// Both directions, because the vertical one reads a transposed packing
+    /// and a transpose is the easiest thing here to get subtly wrong — it
+    /// would still produce a plausible score.
+    #[test]
+    fn the_packed_rules_1_and_3_agree_with_the_loop() {
+        let mut checked = 0;
+        for n in [16usize, 128, 512, 1024, 2048] {
+            let payload: Vec<u8> = (0..n).map(|i| b'0' + (i % 10) as u8).collect();
+            for level in [Level::L, Level::M, Level::Q, Level::H] {
+                let Some((size, modules, reserved)) = premask_grid(&payload, level) else {
+                    continue;
+                };
+                let mut grid = Grid {
+                    size,
+                    modules,
+                    reserved,
+                };
+                for mask in 0..8u32 {
+                    apply_mask(&mut grid, mask);
+
+                    let want_h = rules13_scalar(&grid, true);
+                    let got_h = rules13_packed(&Packed::new(&grid));
+                    assert_eq!(got_h, want_h, "rows: size {size}, {level:?}, mask {mask}");
+
+                    let want_v = rules13_scalar(&grid, false);
+                    let got_v = rules13_packed(&Packed::transposed(&grid));
+                    assert_eq!(
+                        got_v, want_v,
+                        "columns: size {size}, {level:?}, mask {mask}"
+                    );
+
+                    apply_mask(&mut grid, mask);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 100, "only {checked} grids checked");
+    }
+
+    /// Not an assertion — a measurement, printed with `--nocapture`, to say
+    /// whether the remaining pieces are worth touching.
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn where_the_mask_search_still_goes() {
+        let payload: Vec<u8> = (0..2048).map(|i| b'0' + (i % 10) as u8).collect();
+        let Some((size, modules, reserved)) = premask_grid(&payload, Level::H) else {
+            return;
+        };
+        let grid = Grid {
+            size,
+            modules,
+            reserved,
+        };
+        let time = |name: &str, mut f: Box<dyn FnMut()>| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                for _ in 0..2000 {
+                    f();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / 2000.0);
+            }
+            println!("  {name:<24} {:>8.2} us per 8 masks", best / 1000.0 * 8.0);
+        };
+        println!("size {size}");
+        {
+            let g = &grid;
+            time(
+                "Packed::new",
+                Box::new(move || {
+                    std::hint::black_box(Packed::new(g));
+                }),
+            );
+        }
+        {
+            let g = &grid;
+            time(
+                "Packed::transposed",
+                Box::new(move || {
+                    std::hint::black_box(Packed::transposed(g));
+                }),
+            );
+        }
+        {
+            let p = Packed::new(&grid);
+            time(
+                "rule2_packed",
+                Box::new(move || {
+                    std::hint::black_box(rule2_packed(&p));
+                }),
+            );
+        }
+        {
+            let p = Packed::new(&grid);
+            time(
+                "rules13_packed",
+                Box::new(move || {
+                    std::hint::black_box(rules13_packed(&p));
+                }),
+            );
+        }
+        {
+            let mut g = Grid {
+                size: grid.size,
+                modules: grid.modules.clone(),
+                reserved: grid.reserved.clone(),
+            };
+            time(
+                "apply_mask x2",
+                Box::new(move || {
+                    apply_mask(&mut g, 3);
+                    apply_mask(&mut g, 3);
+                }),
+            );
+        }
+    }
+
+    /// The packed delta against actually drawing the format and applying
+    /// the mask.
+    ///
+    /// This is the whole claim of the delta: that `base ^ delta` is the same
+    /// grid, word for word, that `draw_format` plus `apply_mask` produce.
+    /// Checked on every mask of every real grid, because the two halves of
+    /// the delta — pattern and format — occupy disjoint modules and a sign
+    /// error in either would still leave a scoreable grid.
+    #[test]
+    fn the_mask_delta_matches_drawing_and_applying() {
+        let mut checked = 0;
+        for n in [16usize, 128, 512, 1024, 2048] {
+            let payload: Vec<u8> = (0..n).map(|i| b'0' + (i % 10) as u8).collect();
+            for level in [Level::L, Level::M, Level::Q, Level::H] {
+                let Some((size, modules, reserved)) = premask_grid(&payload, level) else {
+                    continue;
+                };
+                let base = Grid {
+                    size,
+                    modules,
+                    reserved,
+                };
+                let base_packed = Packed::new(&base);
+
+                for mask in 0..8u32 {
+                    let mut drawn = Grid {
+                        size,
+                        modules: base.modules.clone(),
+                        reserved: base.reserved.clone(),
+                    };
+                    draw_format(&mut drawn, level, mask);
+                    apply_mask(&mut drawn, mask);
+                    let want = Packed::new(&drawn);
+
+                    let delta = mask_delta(&base, level, mask);
+                    let got: Vec<u64> = base_packed
+                        .words
+                        .iter()
+                        .zip(delta.words.iter())
+                        .map(|(b, d)| b ^ d)
+                        .collect();
+
+                    assert_eq!(got, want.words, "size {size}, {level:?}, mask {mask}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 100, "only {checked} grids checked");
+    }
+
+    /// The transpose against reading the grid by column.
+    #[test]
+    fn the_transpose_is_a_transpose() {
+        for n in [16usize, 512, 2048] {
+            let payload: Vec<u8> = (0..n).map(|i| b'0' + (i % 10) as u8).collect();
+            let Some((size, modules, reserved)) = premask_grid(&payload, Level::Q) else {
+                continue;
+            };
+            let grid = Grid {
+                size,
+                modules,
+                reserved,
+            };
+            let t = Packed::transposed(&grid);
+            for x in 0..size {
+                for y in 0..size {
+                    let bit = t.row(x)[y / 64] >> (y % 64) & 1 == 1;
+                    assert_eq!(bit, grid.at(x, y), "({x}, {y}) at size {size}");
+                }
+            }
+        }
+    }
+
+    /// The two packers against each other, since only one of them runs here.
+    #[test]
+    fn both_packers_agree() {
+        let mut row = [false; 200];
+        let mut x: u64 = 0x1234_5678_9ABC_DEF0;
+        for (i, slot) in row.iter_mut().enumerate() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *slot = (x >> 33) & 1 == 1 || i % 17 == 0;
+        }
+        for len in 0..=200usize {
+            let wpr = len.div_ceil(64).max(1);
+            let mut a = vec![0u64; wpr];
+            let mut b = vec![0u64; wpr];
+            pack_row_scalar(&row[..len], &mut a);
+            pack_row(&row[..len], &mut b);
+            assert_eq!(a, b, "length {len}");
+        }
+    }
 
     #[test]
     fn gf_tables_are_consistent() {

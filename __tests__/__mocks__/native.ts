@@ -71,12 +71,26 @@ const CRC_TABLE = /* @__PURE__ */ (() => {
   return table;
 })();
 
+export function crc32Backend(): string {
+  return 'slice-by-16';
+}
+
 export function crc32(data: Uint8Array, seed = 0): number {
   let c = ~seed;
   for (let i = 0; i < data.length; i++) {
     c = CRC_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8);
   }
   return ~c >>> 0;
+}
+
+export function base64Backend(): string {
+  return 'scalar'
+}
+
+export function adler32Backend(): string {
+  // The mock has no vector path, and saying so is the point: this name
+  // exists so a slower implementation cannot run unannounced.
+  return 'scalar';
 }
 
 export function adler32(data: Uint8Array): number {

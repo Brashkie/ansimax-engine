@@ -23,6 +23,8 @@ describe('the engine reports what it is running', () => {
     const status = engineStatus();
     expect(status.native).toBe(true);
     expect(status.accelerated.length).toBeGreaterThan(0);
+    // Two ways to silently land on a slower path, so two things to report.
+    expect(['pclmulqdq', 'slice-by-16', 'javascript']).toContain(status.crc32Backend);
   });
 
   it('is the same object on the default export, for code that reaches through it', () => {
@@ -155,6 +157,17 @@ describe('the compression surface', () => {
     for (const [label, data] of corpora) {
       expect(crc32(data), `crc32 ${label}`).toBe(ansimax.crc32(data));
       expect(adler32(data), `adler32 ${label}`).toBe(ansimax.adler32(data));
+    }
+  });
+
+  it('agrees at the sizes where crc32 switches implementation', () => {
+    // The folding path starts at 128 bytes and the four-accumulator loop
+    // 64 beyond that. A suite of short fixtures can pass without ever
+    // running the code that ships.
+    const data = new Uint8Array(4096).map((_, i) => (i * 37 + 11) & 0xff);
+    for (const n of [63, 64, 127, 128, 129, 191, 192, 255, 256, 4096]) {
+      const slice = data.subarray(0, n);
+      expect(crc32(slice), `crc32 at ${n} bytes`).toBe(ansimax.crc32(slice));
     }
   });
 

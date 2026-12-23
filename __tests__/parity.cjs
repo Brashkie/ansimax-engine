@@ -60,6 +60,45 @@ for (let round = 0; round < ROUNDS; round++) {
   checked += len
 }
 
+// ─── Checksums ──────────────────────────────────────────────────────────────
+//
+// Sizes that matter here are the ones the unit tests do not reach. The
+// folding path only engages from 128 bytes, and the four-accumulator loop
+// from 64 bytes beyond that, so a suite built from short fixtures can pass
+// while never running the code that ships.
+
+{
+  const sizes = [0, 1, 63, 64, 127, 128, 129, 191, 192, 1024, 48 * 1024, 1 << 20]
+  for (const n of sizes) {
+    const data = Uint8Array.from({ length: n }, () => next() & 0xff)
+    assert.strictEqual(
+      native.crc32(data),
+      ansimax.crc32(data),
+      `crc32 differs at ${n} bytes (backend ${native.crc32Backend()})`,
+    )
+    assert.strictEqual(
+      native.adler32(data),
+      ansimax.adler32(data),
+      `adler32 differs at ${n} bytes (backend ${native.adler32Backend()})`,
+    )
+    // Resuming from a seed crosses the boundary between a folded prefix and
+    // a table-driven tail, which a single call never does.
+    if (n > 200) {
+      const head = data.subarray(0, 137)
+      const tail = data.subarray(137)
+      assert.strictEqual(
+        native.crc32(tail, native.crc32(head)),
+        ansimax.crc32(data),
+        `crc32 does not resume from a seed at ${n} bytes`,
+      )
+    }
+    checked += n
+  }
+  console.log(
+    `checksums ok: ${sizes.length} sizes, crc32 ${native.crc32Backend()}, adler32 ${native.adler32Backend()}`,
+  )
+}
+
 // ─── Compression ────────────────────────────────────────────────────────────
 //
 // Two different contracts, checked differently.

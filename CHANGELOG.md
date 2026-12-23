@@ -38,7 +38,27 @@ it here moved the line down and changed which functions are even arguable.
 
 ### Added
 
-- **`base64Encode`** in Rust. Byte-identical to `ansimax`'s, including the
+- **`base64Encode`** vectorizes with AVX2 where the CPU has it: **7.65x**
+  over this package's own scalar encoder, **117x** over `ansimax` at 48 KB
+  (444.3 µs → 3.8 µs, 12.81 GB/s). `encodeBackend()` says which one ran.
+
+  It carries the only assembly in the crate, and it is one instruction.
+  Muła–Lemire moves four 6-bit fields with two *multiplies* because no SIMD
+  unit will shift 16-bit lanes by four different amounts — and LLVM
+  recognises that multiplying high by 0x0400 is a shift right by 6, rewrites
+  the multiply as a variable shift, finds AVX2 cannot do that either, and
+  widens to 32-bit lanes to get there. The disassembly had no `vpmulhuw` in
+  it at all. Written as `asm!("vpmulhuw …")` the instruction stays and the
+  encoder is 1.41x faster. The comment beside it says all of that, because
+  the line looks like an affectation and is not.
+
+  **The scalar fallback got 55% faster on the way**, from four one-byte
+  pushes per group to one four-byte append: 1.08 → 1.67 GB/s. Worth
+  recording as its own line, because the first measurement of the vector
+  path read 13.2x and that was partly a slow baseline flattering it. The
+  honest figure is the one above.
+
+- **`base64Encode`'s scalar encoder** is byte-identical to `ansimax`'s, including the
   `ANSIMAX_BASE64_INPUT` `TypeError` on bad input.
 - **`base64Decode`**, new — `ansimax` has no decoder. Strict: no whitespace
   skipping, no accepting missing padding. A decoder that quietly repairs its
@@ -79,6 +99,116 @@ input          rust    typescript       verdict
   the TypeScript fallback, and the test mock (which uses `Buffer`). They
   agree only if all three are right.
 
+### Added — QR's mask search over packed rows
+
+A QR encode is **5.5x faster**. 96% of one was the mask search: eight
+masks, each applied to the whole grid and scored against four penalty rules.
+Five changes, each measured before the next was written.
+
+```text
+five payload sizes summed      level L     level H
+before                        3473.27 us  7787.14 us
+packed rule 2                 2835.94     6182.24
+branchless rules 1 and 3      2100.51     4780.08
+ring instead of a shift       1618.60     3478.77
+bit-matrix transpose          1339.72     2794.02
+no masking of the grid at all  622.85     1411.66
+```
+
+- **Rule 2** asks whether each 2x2 block is one colour — four loads and
+  three comparisons. Packed into 64-bit words it is three XORs, two ANDs and
+  a popcount per *64* blocks: 1080 µs to 48 over the eight masks, **22.5x**.
+  Packing itself is `vpcmpgtb` plus `vpmovmskb` where the CPU has AVX2, 32
+  modules per pair of instructions, because `bool` is already a byte holding
+  0 or 1.
+
+- **Rules 1 and 3** walked every module asking "same colour as the last?" —
+  a branch a QR grid makes unpredictable, at about 6.3 ns per module for a
+  loop that does almost nothing. `w ^ (w >> 1)` answers it for 64 modules at
+  once and `trailing_zeros` then walks the *runs*, about half as many
+  iterations with no data-dependent branch. **How runs are scored was not
+  touched**: the same state machine was lifted out intact, so a disagreement
+  could only come from the extraction.
+
+- **The run history** kept its seven lengths newest-first by shifting the
+  array on every run — a 24-byte move per run, and runs arrive about once
+  per two modules. A rotating index instead was worth **23-27%** of the
+  whole encode on its own.
+
+- **The transpose**, which rules 1 and 3 need to read columns as rows, was a
+  module-at-a-time loop. Once the rules themselves were cheap it became the
+  single most expensive piece of the search — 648 µs against 34 for packing
+  the rows — so it became a 64x64 bit-matrix transpose: six rounds of shift,
+  mask and xor per block, nine blocks for the largest common symbol, 648 µs
+  to 51. **12.6x.** The shifts are mirrored from the form *Hacker's Delight*
+  gives, because the book numbers columns from the most significant bit and
+  this packing numbers them from the least; written the book's way it
+  produced a rotation, which is a plausible wrong answer rather than
+  anything that looks broken.
+
+Packing is not for locality, which was the first guess and was wrong: the
+largest symbol's grid is 31 KB of `bool` and already sits in cache, and
+measured, the column walk striding 149 bytes was *faster* than the row walk.
+Packing buys arithmetic.
+
+Both per-module implementations stay in the tree under `cfg(test)` so the
+new ones are checked against something other than themselves, over 160 real
+grids — four error-correction levels at five payload sizes under all eight
+masks, which puts the 64-bit word boundary at a different offset against
+every QR width.
+
+- **No candidate is ever written into the grid.** A mask is a function of
+  position, not of the data, so what it changes is the same XOR mask every
+  time, and the format bits — which the mask never touches — are the only
+  other difference between one candidate and the next. The grid is packed
+  once with mask 0's format written, and each candidate is one XOR away;
+  transposing is linear over XOR, so the column view comes the same way.
+  That removed two full passes over every module per candidate *and* the
+  repacking, and was worth another **2.1x** on top of everything above.
+
+  The pattern is generated as words rather than module by module. Every one
+  of the eight mask functions depends on `x` only through `x % 2`, `x % 3`
+  and `(x / 3) % 2`, so for a fixed row it repeats with period six: six
+  evaluations give the row's pattern and one multiply replicates it across a
+  64-bit word. Rotating the finished word is the obvious way to phase it and
+  is wrong, because 64 is not a multiple of six — the bits that wrap round
+  the top land a phase out of step. The six-bit pattern is rotated before it
+  is replicated instead. The test caught that on the tenth row of a
+  129-module symbol, which is the first row the format bits stop covering
+  for.
+
+### Measured — where a QR encode spends its time
+
+- **Reed-Solomon's inner loop** takes the logarithm of each generator
+  coefficient once per encode instead of once per data byte, and tests
+  `factor == 0` once per byte instead of once per coefficient. On the
+  function alone that is 10-27% depending on degree. It is kept for being
+  strictly faster, not for mattering: the function is **under 1% of a QR
+  encode**.
+
+  The useful result came from getting that wrong first. An ablation put the
+  inner loop at 55% of a level-H encode, which was an artifact — deleting
+  the loop deletes the only thing that writes `result`, so the compiler
+  folds away the feedback term, the shift and most of the function. Asking
+  the question properly, by forcing a mask through the public option rather
+  than deleting code, says **96% of a QR encode is the mask search**:
+  2009 µs against 78 µs at level L with a 2048-byte payload, and 4654
+  against 147 at level H. Eight masks, each scored over the whole grid.
+  Everything else in `encodeQR` — bit packing, Reed-Solomon, grid
+  construction — is the remaining 4% between them.
+
+### Measured and rejected
+
+- **The branchless eight-byte bit-reader refill.** 2.2x on a bit reader
+  measured in isolation, worth nothing inside `inflate` — identical on
+  compressible input and slightly worse on incompressible, because the
+  decoder's time is in the Huffman table and the LZ77 copy. Two of the four
+  kernels from the shootout that drove this release did not transfer; the
+  GF(256) `pshufb` split was the other, because Reed-Solomon multiplies a
+  short array by a coefficient that changes every byte rather than a long
+  buffer by a fixed one. Measuring the kernel is not measuring the program.
+  Both the numbers and the reasoning are kept beside the code.
+
 ### Added — the compression surface
 
 `deflate`, `deflateRaw`, `inflate`, `inflateRaw`, `crc32` and `adler32`, all
@@ -90,7 +220,25 @@ input, which the boundary measurement below says is what actually matters.
   than `ansimax` at 1 MB. Worth noting which half earned it: `ansimax`'s
   JavaScript (2,222 µs/MB) is within 1% of a byte-at-a-time loop in Rust
   (2,240 µs/MB). The language bought nothing; the algorithm bought all of it.
-- **`adler32`** is 4.27x, unrolled by 16. `ansimax`'s source records that the
+- **`adler32`** vectorizes with AVX2 where the CPU has it and keeps the
+  unrolled scalar loop as the fallback: **13.4x** over that fallback,
+  **35.5x** over `ansimax` at 48 KB (34.9 µs → 0.98 µs, 49.92 GB/s).
+  `adler32Backend()` says which one ran, because the fallback is silent and
+  correct and that is exactly what a benchmark should not be unaware of.
+
+  Two instructions carry it. `_mm256_sad_epu8` totals 32 bytes into four
+  lanes in one step — a *horizontal* sum, which no lane-wise operation can
+  express at any width — and `_mm256_maddubs_epi16` does the positional
+  weighting by multiplying and adding adjacent pairs together. A portable
+  vector form of the same kernel, written in Zig with `@Vector` alone,
+  measured 18.25 GB/s against 39.00 for these intrinsics: **portable SIMD
+  reaches about half**, and those two instructions are the half it cannot
+  reach. Worth knowing for a future ARM port and not worth taking on x86.
+
+  The scalar loop stays in the tree and in the bench, which is what makes
+  the row above a number rather than an assertion.
+
+- **`adler32`'s scalar loop** was 4.27x, unrolled by 16. `ansimax`'s source records that the
   same unrolling measured *slower* in JavaScript, because V8 optimizes the
   tight bounded loop better than the hand-unrolled form. Rust is the other
   case, and the comment beside it says so rather than inheriting the
